@@ -1,1063 +1,280 @@
-const bcrypt = require('bcrypt');
-const crypto = require('crypto');
-const { pgPool } = require('../config/database');
-const jwtService = require('./jwt.service');
-const logger = require('../config/logger');
-const { extractDeviceInfo } = require('../utils/device.util');
-
-/**
- * Authentication Service for PayNow Africa
- * Handles login, session management, and token operations
- */
+// src/services/auth.service.js
+const bcrypt = require("bcrypt");
+const { pgPool } = require("../config/database");
+const User = require("../models/User");
+const jwtService = require("./jwt.service");
+const sessionService = require("./session.service"); // 💡 NEW: Import the SessionService
+const logger = require("../config/logger");
+const crypto = require("crypto");
 
 class AuthService {
-  async login(identifier, password, req) {
-    // Step 1: Find user by email or phone
-    logger.debug('Login attempt', { identifier });
-    
-    const user = await this.findUserByIdentifier(identifier);
-    
-    if (!user) {
-      logger.warn('Login attempt with non-existent user', { identifier });
-      throw new Error('Invalid credentials');
-    }
-
-    logger.debug('User found', { userId: user.id, hasPassword: !!user.password_hash });
-
-    // Step 2: Verify password
-    const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    
-    logger.debug('Password verification', { userId: user.id, isValid: isPasswordValid });
-    
-    if (!isPasswordValid) {
-      logger.warn('Login attempt with invalid password', { 
-        userId: user.id, 
-        identifier 
-      });
-      throw new Error('Invalid credentials');
-    }
-
-    // Step 3: Check if user is verified (email OR phone must be verified)
-    const isVerified = user.is_email_verified || user.is_phone_verified;
-    
-    logger.debug('Verification check', { 
-      userId: user.id, 
-      isEmailVerified: user.is_email_verified,
-      isPhoneVerified: user.is_phone_verified,
-      isVerified 
-    });
-    
-    if (!isVerified) {
-      logger.info('Login attempt by unverified user', { userId: user.id });
-      throw new Error('Please verify your account first');
-    }
-
-    // Step 4: Extract device information
-    const deviceInfo = extractDeviceInfo(req);
-    logger.debug('Extracted device info', { deviceInfo });
-
-    // Step 5: Generate token family BEFORE creating session
-    const tokenFamily = crypto.randomUUID();
-
-    // Step 6: Create session in database (with placeholder token)
-    const session = await this.createSession(user.id, deviceInfo, tokenFamily);
-
-    // Step 7: Generate JWT token pair with the session ID
-    const tokens = jwtService.generateTokenPair(user, session.id, tokenFamily);
-
-    // Step 8: Update with actual refresh token hash
-    await this.storeRefreshToken(session.id, tokens.refreshToken, tokens.tokenFamily);
-
-    // Step 9: Log successful login
-    logger.info('User logged in successfully', {
-      userId: user.id,
-      sessionId: session.id,
-      deviceType: deviceInfo.deviceType,
-      ip: deviceInfo.ip
-    });
-
-    // Return sanitized user data (no password hash)
-    const sanitizedUser = this.sanitizeUser(user);
-
-    return {
-      user: sanitizedUser,
-      tokens,
-      session: {
-        id: session.id,
-        deviceType: deviceInfo.deviceType,
-        deviceName: deviceInfo.deviceName,
-        createdAt: session.created_at
+  /**
+   * Authenticate user and create session
+   * @param {string} emailOrPhone - Email or phone number
+   * @param {string} password - Plain text password
+   * @param {Object} deviceInfo - Device fingerprint data
+   * @returns {Promise<Object>} - { user, tokens, session }
+   */
+  async login(emailOrPhone, password, deviceInfo) {
+    try {
+      // 1️⃣ Find user
+      const user = await User.findByEmailOrPhone(emailOrPhone);
+      if (!user) {
+        throw new Error("INVALID_CREDENTIALS");
       }
-    };
-  }
 
-  async findUserByIdentifier(identifier) {
-    const query = `
-      SELECT 
-        id, email, phone, password_hash, 
-        is_email_verified, is_phone_verified, created_at
-      FROM users
-      WHERE email = $1 OR phone = $1
-      LIMIT 1
-    `;
+      // 2️⃣ Verify password
+      const isValidPassword = await bcrypt.compare(
+        password,
+        user.password_hash
+      );
+      if (!isValidPassword) {
+        throw new Error("INVALID_CREDENTIALS");
+      }
 
-    try {
-      const result = await pgPool.query(query, [identifier]);
-      return result.rows[0] || null;
-    } catch (error) {
-      logger.error('Database error finding user', { 
-        error: error.message, 
-        identifier 
+      // 3️⃣ Check verification (either email OR phone must be verified)
+      const isVerified = user.isEmailVerified || user.isPhoneVerified;
+      if (!isVerified) {
+        throw new Error("USER_NOT_VERIFIED");
+      }
+
+      // 4️⃣ Create a unique token family and session id for this login session
+      const tokenFamily = `${user.id}-${Date.now()}`;
+      const sessionId = crypto.randomUUID();
+
+      // 5️⃣ Generate token pair using the pre-generated sessionId
+      const tokens = jwtService.generateTokenPair(user, sessionId, tokenFamily);
+
+      // 6️⃣ Hash refresh token so we can store it together with the session atomically
+      const refreshTokenHash = await bcrypt.hash(tokens.refreshToken, 10);
+
+      // 7️⃣ Create session using the dedicated service
+      const session = await sessionService.createSession(user.id, deviceInfo, {
+        id: sessionId,
+        refreshTokenHash,
+        tokenFamily,
       });
-      throw new Error('Database error');
+
+      // 8️⃣ Log successful login
+      logger.info("User logged in successfully", {
+        userId: user.id,
+        sessionId: session.id,
+        deviceType: deviceInfo.deviceType,
+        ip: deviceInfo.ip,
+      });
+
+      // 9️⃣ Return sanitized data
+      return {
+        user: this.sanitizeUser(user),
+        tokens,
+        session: {
+          id: session.id,
+          deviceType: session.device_type,
+          deviceName: session.device_name,
+          createdAt: session.created_at,
+        },
+      };
+    } catch (error) {
+      logger.error("Login error", { error: error.message });
+      throw error;
     }
   }
 
-  async createSession(userId, deviceInfo, tokenFamily) {
-    const expiresAt = new Date();
-    expiresAt.setDate(expiresAt.getDate() + 7);
-
-    // Create a placeholder hash (will be updated with real token later)
-    const placeholderHash = await bcrypt.hash('placeholder-' + Date.now(), 10);
-
-    logger.debug('Creating session', { 
-      userId, 
-      tokenFamily,
-      hasPlaceholder: !!placeholderHash 
-    });
-
-    const query = `
-      INSERT INTO sessions (
-        user_id, 
-        refresh_token_hash,
-        access_token_family,
-        device_type, 
-        device_name, 
-        browser, 
-        os, 
-        ip_address, 
-        user_agent,
-        expires_at
-      )
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
-      RETURNING id, created_at, device_type, device_name, browser, os
-    `;
-
-    const values = [
-      userId,
-      placeholderHash,
-      tokenFamily,
-      deviceInfo.deviceType || 'unknown',
-      deviceInfo.deviceName || 'Unknown Device',
-      deviceInfo.browser || 'Unknown Browser',
-      deviceInfo.os || 'Unknown OS',
-      deviceInfo.ip || 'unknown',
-      deviceInfo.userAgent || '',
-      expiresAt
-    ];
+  /**
+   * Refresh access token using a refresh token (with rotation)
+   * NOTE: This method remains largely in AuthService because it requires a 
+   * critical database transaction (FOR UPDATE lock) and user loading.
+   */
+  async refreshToken(refreshToken) {
+    const client = await pgPool.connect();
 
     try {
-      const result = await pgPool.query(query, values);
-      logger.debug('Session created', { sessionId: result.rows[0].id });
-      return result.rows[0];
-    } catch (error) {
-      logger.error('Database error creating session', { 
-        error: error.message,
-        errorDetail: error.detail,
-        userId
+      await client.query('BEGIN');
+
+      // 1) Verify token and load session
+      const payload = jwtService.verifyRefreshToken(refreshToken);
+      const { sessionId, tokenFamily, jti } = payload;
+
+      logger.debug("🔍 Token refresh attempt", { sessionId, tokenFamily, jti, tokenLength: refreshToken.length });
+
+      // Load session with a FOR UPDATE lock (requires direct client interaction)
+      const sessionRes = await client.query(
+        "SELECT * FROM sessions WHERE id = $1 FOR UPDATE",
+        [sessionId]
+      );
+
+      if (sessionRes.rows.length === 0) {
+        throw new Error("SESSION_NOT_FOUND");
+      }
+
+      const session = sessionRes.rows[0];
+
+      // ... (Skipping verbose debug logs for brevity, but they are still valid)
+
+      // 2) Validate session state (kept in AuthService for transactional rollback logic)
+      if (!session.is_active || (session.expires_at && new Date(session.expires_at) < new Date())) {
+        await client.query('ROLLBACK');
+        logger.warn("⚠️ Session is inactive or expired", { sessionId });
+        throw new Error("SESSION_INACTIVE_OR_EXPIRED");
+      }
+
+      if (!session.refresh_token_hash) {
+        await client.query('ROLLBACK');
+        throw new Error("INVALID_SESSION_STATE");
+      }
+
+      // Token comparison
+      const tokenMatches = await bcrypt.compare(refreshToken, session.refresh_token_hash);
+
+      if (!tokenMatches) {
+        // SECURITY BREACH DETECTED: Use the dedicated service method for revocation
+        logger.error("🚨 TOKEN REUSE DETECTED - Invalidating session", { sessionId });
+        
+        // 💡 CHANGE: Use the session service to revoke (will handle blacklisting)
+        await sessionService.revokeSession(sessionId); 
+
+        await client.query('COMMIT'); // Commit the revocation
+        throw new Error("TOKEN_REUSE_DETECTED");
+      }
+
+      // 4) Load user
+      const userRes = await client.query('SELECT * FROM users WHERE id = $1', [session.user_id]);
+      if (userRes.rows.length === 0) {
+        await client.query('ROLLBACK');
+        throw new Error("USER_NOT_FOUND");
+      }
+      const user = userRes.rows[0];
+
+      // 5) Generate NEW token pair
+      const newRefreshToken = jwtService.generateRefreshToken(sessionId, tokenFamily);
+      
+      // 6) Hash the NEW refresh token
+      const newRefreshHash = await bcrypt.hash(newRefreshToken, 10);
+
+      // 7) ATOMIC UPDATE: Store new token hash (must use the same client/transaction)
+      await client.query(
+        `UPDATE sessions SET refresh_token_hash = $1, last_activity_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2`,
+        [newRefreshHash, sessionId]
+      );
+      
+      await client.query('COMMIT');
+
+      // 8) Generate new access token
+      const newAccessToken = jwtService.generateAccessToken(user);
+
+      logger.info("✅ Refresh token rotated securely", {
+        sessionId,
+        userId: user.id,
+        tokenFamily,
       });
-      throw new Error('Failed to create session');
+
+      return {
+        accessToken: newAccessToken,
+        refreshToken: newRefreshToken,
+        user: this.sanitizeUser(user)
+      };
+
+    } catch (error) {
+      await client.query('ROLLBACK');
+      logger.error("❌ Token refresh failed", { error: error.message });
+      throw error;
+    } finally {
+      client.release();
     }
   }
 
-  async storeRefreshToken(sessionId, refreshToken, tokenFamily) {
-    const tokenHash = await bcrypt.hash(refreshToken, 10);
+  /**
+   * Invalidate a session (used for token reuse detection and logout)
+   * 💡 CHANGE: Delegates to SessionService
+   * @param {string} sessionId - Session UUID
+   */
+  async invalidateSession(sessionId) {
+    return sessionService.invalidateSession(sessionId);
+  }
 
-    const query = `
-      UPDATE sessions
-      SET 
-        refresh_token_hash = $1,
-        access_token_family = $2,
-        updated_at = CURRENT_TIMESTAMP
-      WHERE id = $3
-    `;
-
+  /**
+   * Logout user by invalidating their session(s)
+   * 💡 CHANGE: Uses SessionService methods for database operations
+   * @param {string} userId
+   * @param {string|null} refreshToken
+   * @returns {Promise<Object>} { success: boolean, sessionsInvalidated: number }
+   */
+  async logout(userId, refreshToken = null) {
     try {
-      await pgPool.query(query, [tokenHash, tokenFamily, sessionId]);
-      logger.debug('Refresh token stored', { sessionId });
+      if (refreshToken) {
+        // Find all active sessions for the user to compare the hash
+        const sessions = await sessionService.getActiveSessionsForUser(userId);
+
+        if (sessions.length === 0) {
+          logger.warn('Logout attempted but no active sessions found', { userId });
+          return { success: true, sessionsInvalidated: 0, message: 'No active sessions found' };
+        }
+
+        let matchingSessionId = null;
+        for (const session of sessions) {
+          if (!session.refresh_token_hash) continue;
+          const isMatch = await bcrypt.compare(refreshToken, session.refresh_token_hash);
+          if (isMatch) {
+            matchingSessionId = session.id;
+            break;
+          }
+        }
+
+        if (!matchingSessionId) {
+          logger.warn('Logout attempted with invalid refresh token', { userId });
+          return { success: true, sessionsInvalidated: 0, message: 'Session already invalidated or token mismatch' };
+        }
+
+        // Revoke the matching session using the dedicated service method
+        await sessionService.revokeSession(matchingSessionId);
+
+        logger.info('User logged out successfully', { userId, sessionId: matchingSessionId, method: 'specific_session' });
+
+        return { success: true, sessionsInvalidated: 1, sessionId: matchingSessionId };
+      } else {
+        // Invalidate all active sessions for the user
+        const sessionsInvalidated = await sessionService.invalidateAllUserSessions(userId);
+
+        logger.info('User logged out from all sessions', {
+          userId,
+          sessionsInvalidated,
+          method: 'all_sessions'
+        });
+
+        return {
+          success: true,
+          sessionsInvalidated,
+          method: 'all_sessions'
+        };
+      }
     } catch (error) {
-      logger.error('Database error storing refresh token', { 
-        error: error.message, 
-        sessionId 
-      });
-      throw new Error('Failed to store refresh token');
+      logger.error('Logout error', { error: error.message, userId });
+      throw new Error('Failed to logout user');
     }
   }
 
+  /**
+   * Helper: Invalidate all sessions for a user
+   * 💡 CHANGE: Delegates to SessionService
+   * @param {string} userId
+   * @returns {Promise<number>} Number of sessions invalidated
+   */
+  async invalidateAllUserSessions(userId) {
+    return sessionService.invalidateAllUserSessions(userId);
+  }
+
+  /**
+   * Remove sensitive fields from user object
+   * @param {Object} user - User object
+   * @returns {Object} - Sanitized user
+   */
   sanitizeUser(user) {
     const { password_hash, ...sanitized } = user;
     return sanitized;
   }
-
-  async getActiveSessions(userId) {
-    const query = `
-      SELECT 
-        id, device_type, device_name, browser, os, ip_address,
-        last_activity_at, created_at
-      FROM sessions
-      WHERE user_id = $1 
-        AND is_active = TRUE
-        AND expires_at > CURRENT_TIMESTAMP
-      ORDER BY last_activity_at DESC
-    `;
-
-    try {
-      const result = await pgPool.query(query, [userId]);
-      return result.rows;
-    } catch (error) {
-      logger.error('Database error fetching active sessions', { 
-        error: error.message, 
-        userId 
-      });
-      throw new Error('Failed to fetch sessions');
-    }
-  }
-
-  async updateSessionActivity(sessionId) {
-    const query = `
-      UPDATE sessions
-      SET last_activity_at = CURRENT_TIMESTAMP
-      WHERE id = $1
-    `;
-
-    try {
-      await pgPool.query(query, [sessionId]);
-    } catch (error) {
-      logger.debug('Failed to update session activity', { 
-        error: error.message, 
-        sessionId 
-      });
-    }
-  }
 }
 
 module.exports = new AuthService();
-
-
-
-// const bcrypt = require('bcrypt');
-// const { pgPool } = require('../config/database'); // FIXED: Use pgPool from your database config
-// const jwtService = require('./jwt.service');
-// const logger = require('../config/logger');
-// const { extractDeviceInfo } = require('../utils/device.util');
-
-// /**
-//  * Authentication Service for PayNow Africa
-//  * Handles login, session management, and token operations
-//  */
-
-// class AuthService {
-//   /**
-//    * Login user with email/phone and password
-//    * Creates session and returns JWT tokens
-//    * 
-//    * @param {string} identifier - Email or phone number
-//    * @param {string} password - Plain text password
-//    * @param {Object} req - Express request object (for device info)
-//    * @returns {Object} { user, tokens, session }
-//    */
-//   async login(identifier, password, req) {
-//     // Step 1: Find user by email or phone
-//     const user = await this.findUserByIdentifier(identifier);
-    
-//     if (!user) {
-//       logger.warn('Login attempt with non-existent user', { identifier });
-//       throw new Error('Invalid credentials');
-//     }
-
-//     // Step 2: Verify password
-//     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    
-//     if (!isPasswordValid) {
-//       logger.warn('Login attempt with invalid password', { 
-//         userId: user.id, 
-//         identifier 
-//       });
-//       throw new Error('Invalid credentials');
-//     }
-
-//     // Step 3: Check if user is verified
-//     if (!user.is_verified) {
-//       logger.info('Login attempt by unverified user', { userId: user.id });
-//       throw new Error('Please verify your account first');
-//     }
-
-//     // Step 4: Extract device information
-//     const deviceInfo = extractDeviceInfo(req);
-    
-//     // DEBUG: Log what we extracted
-//     logger.debug('Extracted device info', { deviceInfo });
-
-//     // Step 5: Create session in database
-//     const session = await this.createSession(user.id, deviceInfo);
-
-//     // Step 6: Generate JWT token pair
-//     const tokens = jwtService.generateTokenPair(user, session.id);
-
-//     // Step 7: Hash and store refresh token
-//     await this.storeRefreshToken(session.id, tokens.refreshToken, tokens.tokenFamily);
-
-//     // Step 8: Log successful login
-//     logger.info('User logged in successfully', {
-//       userId: user.id,
-//       sessionId: session.id,
-//       deviceType: deviceInfo.deviceType,
-//       ip: deviceInfo.ip
-//     });
-
-//     // Return sanitized user data (no password hash)
-//     const sanitizedUser = this.sanitizeUser(user);
-
-//     return {
-//       user: sanitizedUser,
-//       tokens,
-//       session: {
-//         id: session.id,
-//         deviceType: deviceInfo.deviceType,
-//         deviceName: deviceInfo.deviceName,
-//         createdAt: session.created_at
-//       }
-//     };
-//   }
-
-//   /**
-//    * Find user by email or phone number
-//    * 
-//    * @param {string} identifier - Email or phone number
-//    * @returns {Object|null} User object or null
-//    */
-//   async findUserByIdentifier(identifier) {
-//     const query = `
-//       SELECT 
-//         id, email, phone, password_hash, 
-//         is_verified, role, created_at
-//       FROM users
-//       WHERE email = $1 OR phone = $1
-//       LIMIT 1
-//     `;
-
-//     try {
-//       const result = await pgPool.query(query, [identifier]);
-//       return result.rows[0] || null;
-//     } catch (error) {
-//       logger.error('Database error finding user', { 
-//         error: error.message, 
-//         identifier 
-//       });
-//       throw new Error('Database error');
-//     }
-//   }
-
-//   /**
-//    * Create session in database
-//    * UPDATED: Added fallback values for missing device info
-//    * 
-//    * @param {string} userId - User UUID
-//    * @param {Object} deviceInfo - Device information
-//    * @returns {Object} Session object
-//    */
-//   async createSession(userId, deviceInfo) {
-//     const expiresAt = new Date();
-//     expiresAt.setDate(expiresAt.getDate() + 7); // 7 days from now
-
-//     // Provide fallback values if device info is missing
-//     const query = `
-//       INSERT INTO sessions (
-//         user_id, 
-//         device_type, 
-//         device_name, 
-//         browser, 
-//         os, 
-//         ip_address, 
-//         user_agent,
-//         expires_at
-//       )
-//       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-//       RETURNING id, created_at, device_type, device_name, browser, os
-//     `;
-
-//     const values = [
-//       userId,
-//       deviceInfo.deviceType || 'unknown',
-//       deviceInfo.deviceName || 'Unknown Device',
-//       deviceInfo.browser || 'Unknown Browser',
-//       deviceInfo.os || 'Unknown OS',
-//       deviceInfo.ip || 'unknown',
-//       deviceInfo.userAgent || '',
-//       expiresAt
-//     ];
-
-//     try {
-//       const result = await pgPool.query(query, values);
-//       return result.rows[0];
-//     } catch (error) {
-//       logger.error('Database error creating session', { 
-//         error: error.message, 
-//         userId,
-//         deviceInfo // Log device info to debug
-//       });
-//       throw new Error('Failed to create session');
-//     }
-//   }
-
-//   /**
-//    * Store hashed refresh token in session
-//    * 
-//    * @param {string} sessionId - Session UUID
-//    * @param {string} refreshToken - JWT refresh token
-//    * @param {string} tokenFamily - Token family UUID
-//    */
-//   async storeRefreshToken(sessionId, refreshToken, tokenFamily) {
-//     // Hash the refresh token before storing
-//     const tokenHash = await bcrypt.hash(refreshToken, 10);
-
-//     const query = `
-//       UPDATE sessions
-//       SET 
-//         refresh_token_hash = $1,
-//         access_token_family = $2,
-//         updated_at = CURRENT_TIMESTAMP
-//       WHERE id = $3
-//     `;
-
-//     try {
-//       await pgPool.query(query, [tokenHash, tokenFamily, sessionId]);
-//     } catch (error) {
-//       logger.error('Database error storing refresh token', { 
-//         error: error.message, 
-//         sessionId 
-//       });
-//       throw new Error('Failed to store refresh token');
-//     }
-//   }
-
-//   /**
-//    * Sanitize user object (remove sensitive data)
-//    * 
-//    * @param {Object} user - User object from database
-//    * @returns {Object} Sanitized user object
-//    */
-//   sanitizeUser(user) {
-//     const { password_hash, ...sanitized } = user;
-//     return sanitized;
-//   }
-
-//   /**
-//    * Get active sessions for user
-//    * Used for displaying "Active Sessions" in user dashboard
-//    * 
-//    * @param {string} userId - User UUID
-//    * @returns {Array} Array of active sessions
-//    */
-//   async getActiveSessions(userId) {
-//     const query = `
-//       SELECT 
-//         id,
-//         device_type,
-//         device_name,
-//         browser,
-//         os,
-//         ip_address,
-//         last_activity_at,
-//         created_at
-//       FROM sessions
-//       WHERE user_id = $1 
-//         AND is_active = TRUE
-//         AND expires_at > CURRENT_TIMESTAMP
-//       ORDER BY last_activity_at DESC
-//     `;
-
-//     try {
-//       const result = await pgPool.query(query, [userId]);
-//       return result.rows;
-//     } catch (error) {
-//       logger.error('Database error fetching active sessions', { 
-//         error: error.message, 
-//         userId 
-//       });
-//       throw new Error('Failed to fetch sessions');
-//     }
-//   }
-
-//   /**
-//    * Update session last activity timestamp
-//    * Called on each authenticated request
-//    * 
-//    * @param {string} sessionId - Session UUID
-//    */
-//   async updateSessionActivity(sessionId) {
-//     const query = `
-//       UPDATE sessions
-//       SET last_activity_at = CURRENT_TIMESTAMP
-//       WHERE id = $1
-//     `;
-
-//     try {
-//       await pgPool.query(query, [sessionId]);
-//     } catch (error) {
-//       // Non-critical error, just log it
-//       logger.debug('Failed to update session activity', { 
-//         error: error.message, 
-//         sessionId 
-//       });
-//     }
-//   }
-// }
-
-// module.exports = new AuthService();
-
-
-
-
-
-
-
-// // const bcrypt = require('bcrypt');
-// // const pool = require('../config/database');
-// // const jwtService = require('./jwt.service');
-// // const logger = require('./logger.service');
-// // const { extractDeviceInfo } = require('../utils/device.util');
-
-// // /**
-// //  * Authentication Service for PayNow Africa
-// //  * Handles login, session management, and token operations
-// //  */
-
-// // class AuthService {
-// //   /**
-// //    * Login user with email/phone and password
-// //    * Creates session and returns JWT tokens
-// //    * 
-// //    * @param {string} identifier - Email or phone number
-// //    * @param {string} password - Plain text password
-// //    * @param {Object} req - Express request object (for device info)
-// //    * @returns {Object} { user, tokens, session }
-// //    */
-// //   async login(identifier, password, req) {
-// //     // Step 1: Find user by email or phone
-// //     const user = await this.findUserByIdentifier(identifier);
-    
-// //     if (!user) {
-// //       logger.warn('Login attempt with non-existent user', { identifier });
-// //       throw new Error('Invalid credentials');
-// //     }
-
-// //     // Step 2: Verify password
-// //     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    
-// //     if (!isPasswordValid) {
-// //       logger.warn('Login attempt with invalid password', { 
-// //         userId: user.id, 
-// //         identifier 
-// //       });
-// //       throw new Error('Invalid credentials');
-// //     }
-
-// //     // Step 3: Check if user is verified
-// //     if (!user.is_verified) {
-// //       logger.info('Login attempt by unverified user', { userId: user.id });
-// //       throw new Error('Please verify your account first');
-// //     }
-
-// //     // Step 4: Extract device information
-// //     const deviceInfo = extractDeviceInfo(req);
-
-// //     // Step 5: Create session in database
-// //     const session = await this.createSession(user.id, deviceInfo);
-
-// //     // Step 6: Generate JWT token pair
-// //     const tokens = jwtService.generateTokenPair(user, session.id);
-
-// //     // Step 7: Hash and store refresh token
-// //     await this.storeRefreshToken(session.id, tokens.refreshToken, tokens.tokenFamily);
-
-// //     // Step 8: Log successful login
-// //     logger.info('User logged in successfully', {
-// //       userId: user.id,
-// //       sessionId: session.id,
-// //       deviceType: deviceInfo.deviceType,
-// //       ip: deviceInfo.ip
-// //     });
-
-// //     // Return sanitized user data (no password hash)
-// //     const sanitizedUser = this.sanitizeUser(user);
-
-// //     return {
-// //       user: sanitizedUser,
-// //       tokens,
-// //       session: {
-// //         id: session.id,
-// //         deviceType: deviceInfo.deviceType,
-// //         deviceName: deviceInfo.deviceName,
-// //         createdAt: session.created_at
-// //       }
-// //     };
-// //   }
-
-// //   /**
-// //    * Find user by email or phone number
-// //    * 
-// //    * @param {string} identifier - Email or phone number
-// //    * @returns {Object|null} User object or null
-// //    */
-// //   async findUserByIdentifier(identifier) {
-// //     const query = `
-// //       SELECT 
-// //         id, email, phone_number, password_hash, 
-// //         is_verified, role, created_at
-// //       FROM users
-// //       WHERE email = $1 OR phone_number = $1
-// //       LIMIT 1
-// //     `;
-
-// //     try {
-// //       const result = await pool.query(query, [identifier]);
-// //       return result.rows[0] || null;
-// //     } catch (error) {
-// //       logger.error('Database error finding user', { 
-// //         error: error.message, 
-// //         identifier 
-// //       });
-// //       throw new Error('Database error');
-// //     }
-// //   }
-
-// //   /**
-// //    * Create session in database
-// //    * 
-// //    * @param {string} userId - User UUID
-// //    * @param {Object} deviceInfo - Device information
-// //    * @returns {Object} Session object
-// //    */
-// //   async createSession(userId, deviceInfo) {
-// //     const expiresAt = new Date();
-// //     expiresAt.setDate(expiresAt.getDate() + 7); // 7 days from now
-
-// //     const query = `
-// //       INSERT INTO sessions (
-// //         user_id, 
-// //         device_type, 
-// //         device_name, 
-// //         browser, 
-// //         os, 
-// //         ip_address, 
-// //         user_agent,
-// //         expires_at
-// //       )
-// //       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-// //       RETURNING id, created_at
-// //     `;
-
-// //     const values = [
-// //       userId,
-// //       deviceInfo.deviceType,
-// //       deviceInfo.deviceName,
-// //       deviceInfo.browser,
-// //       deviceInfo.os,
-// //       deviceInfo.ip,
-// //       deviceInfo.userAgent,
-// //       expiresAt
-// //     ];
-
-// //     try {
-// //       const result = await pool.query(query, values);
-// //       return result.rows[0];
-// //     } catch (error) {
-// //       logger.error('Database error creating session', { 
-// //         error: error.message, 
-// //         userId 
-// //       });
-// //       throw new Error('Failed to create session');
-// //     }
-// //   }
-
-// //   /**
-// //    * Store hashed refresh token in session
-// //    * 
-// //    * @param {string} sessionId - Session UUID
-// //    * @param {string} refreshToken - JWT refresh token
-// //    * @param {string} tokenFamily - Token family UUID
-// //    */
-// //   async storeRefreshToken(sessionId, refreshToken, tokenFamily) {
-// //     // Hash the refresh token before storing
-// //     const tokenHash = await bcrypt.hash(refreshToken, 10);
-
-// //     const query = `
-// //       UPDATE sessions
-// //       SET 
-// //         refresh_token_hash = $1,
-// //         access_token_family = $2,
-// //         updated_at = CURRENT_TIMESTAMP
-// //       WHERE id = $3
-// //     `;
-
-// //     try {
-// //       await pool.query(query, [tokenHash, tokenFamily, sessionId]);
-// //     } catch (error) {
-// //       logger.error('Database error storing refresh token', { 
-// //         error: error.message, 
-// //         sessionId 
-// //       });
-// //       throw new Error('Failed to store refresh token');
-// //     }
-// //   }
-
-// //   /**
-// //    * Sanitize user object (remove sensitive data)
-// //    * 
-// //    * @param {Object} user - User object from database
-// //    * @returns {Object} Sanitized user object
-// //    */
-// //   sanitizeUser(user) {
-// //     const { password_hash, ...sanitized } = user;
-// //     return sanitized;
-// //   }
-
-// //   /**
-// //    * Get active sessions for user
-// //    * Used for displaying "Active Sessions" in user dashboard
-// //    * 
-// //    * @param {string} userId - User UUID
-// //    * @returns {Array} Array of active sessions
-// //    */
-// //   async getActiveSessions(userId) {
-// //     const query = `
-// //       SELECT 
-// //         id,
-// //         device_type,
-// //         device_name,
-// //         browser,
-// //         os,
-// //         ip_address,
-// //         last_activity_at,
-// //         created_at
-// //       FROM sessions
-// //       WHERE user_id = $1 
-// //         AND is_active = TRUE
-// //         AND expires_at > CURRENT_TIMESTAMP
-// //       ORDER BY last_activity_at DESC
-// //     `;
-
-// //     try {
-// //       const result = await pool.query(query, [userId]);
-// //       return result.rows;
-// //     } catch (error) {
-// //       logger.error('Database error fetching active sessions', { 
-// //         error: error.message, 
-// //         userId 
-// //       });
-// //       throw new Error('Failed to fetch sessions');
-// //     }
-// //   }
-
-// //   /**
-// //    * Update session last activity timestamp
-// //    * Called on each authenticated request
-// //    * 
-// //    * @param {string} sessionId - Session UUID
-// //    */
-// //   async updateSessionActivity(sessionId) {
-// //     const query = `
-// //       UPDATE sessions
-// //       SET last_activity_at = CURRENT_TIMESTAMP
-// //       WHERE id = $1
-// //     `;
-
-// //     try {
-// //       await pool.query(query, [sessionId]);
-// //     } catch (error) {
-// //       // Non-critical error, just log it
-// //       logger.debug('Failed to update session activity', { 
-// //         error: error.message, 
-// //         sessionId 
-// //       });
-// //     }
-// //   }
-// // }
-
-// // module.exports = new AuthService();
-
-
-// const bcrypt = require('bcrypt');
-// const pool = require('../config/database');
-// const jwtService = require('./jwt.service');
-// const logger = require('../config/logger');
-// const { extractDeviceInfo } = require('../utils/device.util');
-
-// /**
-//  * Authentication Service for PayNow Africa
-//  * Handles login, session management, and token operations
-//  */
-
-// class AuthService {
-//   /**
-//    * Login user with email/phone and password
-//    * Creates session and returns JWT tokens
-//    * 
-//    * @param {string} identifier - Email or phone number
-//    * @param {string} password - Plain text password
-//    * @param {Object} req - Express request object (for device info)
-//    * @returns {Object} { user, tokens, session }
-//    */
-//   async login(identifier, password, req) {
-//     // Step 1: Find user by email or phone
-//     const user = await this.findUserByIdentifier(identifier);
-    
-//     if (!user) {
-//       logger.warn('Login attempt with non-existent user', { identifier });
-//       throw new Error('Invalid credentials');
-//     }
-
-//     // Step 2: Verify password
-//     const isPasswordValid = await bcrypt.compare(password, user.password_hash);
-    
-//     if (!isPasswordValid) {
-//       logger.warn('Login attempt with invalid password', { 
-//         userId: user.id, 
-//         identifier 
-//       });
-//       throw new Error('Invalid credentials');
-//     }
-
-//     // Step 3: Check if user is verified
-//     if (!user.is_verified) {
-//       logger.info('Login attempt by unverified user', { userId: user.id });
-//       throw new Error('Please verify your account first');
-//     }
-
-//     // Step 4: Extract device information
-//     const deviceInfo = extractDeviceInfo(req);
-    
-//     // DEBUG: Log what we extracted
-//     logger.debug('Extracted device info', { deviceInfo });
-
-//     // Step 5: Create session in database
-//     const session = await this.createSession(user.id, deviceInfo);
-
-//     // Step 6: Generate JWT token pair
-//     const tokens = jwtService.generateTokenPair(user, session.id);
-
-//     // Step 7: Hash and store refresh token
-//     await this.storeRefreshToken(session.id, tokens.refreshToken, tokens.tokenFamily);
-
-//     // Step 8: Log successful login
-//     logger.info('User logged in successfully', {
-//       userId: user.id,
-//       sessionId: session.id,
-//       deviceType: deviceInfo.deviceType,
-//       ip: deviceInfo.ip
-//     });
-
-//     // Return sanitized user data (no password hash)
-//     const sanitizedUser = this.sanitizeUser(user);
-
-//     return {
-//       user: sanitizedUser,
-//       tokens,
-//       session: {
-//         id: session.id,
-//         deviceType: deviceInfo.deviceType,
-//         deviceName: deviceInfo.deviceName,
-//         createdAt: session.created_at
-//       }
-//     };
-//   }
-
-//   /**
-//    * Find user by email or phone number
-//    * 
-//    * @param {string} identifier - Email or phone number
-//    * @returns {Object|null} User object or null
-//    */
-//   async findUserByIdentifier(identifier) {
-//     const query = `
-//       SELECT 
-//         id, email, phone_number, password_hash, 
-//         is_verified, role, created_at
-//       FROM users
-//       WHERE email = $1 OR phone_number = $1
-//       LIMIT 1
-//     `;
-
-//     try {
-//       const result = await pool.query(query, [identifier]);
-//       return result.rows[0] || null;
-//     } catch (error) {
-//       logger.error('Database error finding user', { 
-//         error: error.message, 
-//         identifier 
-//       });
-//       throw new Error('Database error');
-//     }
-//   }
-
-//   /**
-//    * Create session in database
-//    * UPDATED: Added fallback values for missing device info
-//    * 
-//    * @param {string} userId - User UUID
-//    * @param {Object} deviceInfo - Device information
-//    * @returns {Object} Session object
-//    */
-//   async createSession(userId, deviceInfo) {
-//     const expiresAt = new Date();
-//     expiresAt.setDate(expiresAt.getDate() + 7); // 7 days from now
-
-//     // Provide fallback values if device info is missing
-//     const query = `
-//       INSERT INTO sessions (
-//         user_id, 
-//         device_type, 
-//         device_name, 
-//         browser, 
-//         os, 
-//         ip_address, 
-//         user_agent,
-//         expires_at
-//       )
-//       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-//       RETURNING id, created_at, device_type, device_name, browser, os
-//     `;
-
-//     const values = [
-//       userId,
-//       deviceInfo.deviceType || 'unknown',
-//       deviceInfo.deviceName || 'Unknown Device',
-//       deviceInfo.browser || 'Unknown Browser',
-//       deviceInfo.os || 'Unknown OS',
-//       deviceInfo.ip || 'unknown',
-//       deviceInfo.userAgent || '',
-//       expiresAt
-//     ];
-
-//     try {
-//       const result = await pool.query(query, values);
-//       return result.rows[0];
-//     } catch (error) {
-//       logger.error('Database error creating session', { 
-//         error: error.message, 
-//         userId,
-//         deviceInfo // Log device info to debug
-//       });
-//       throw new Error('Failed to create session');
-//     }
-//   }
-
-//   /**
-//    * Store hashed refresh token in session
-//    * 
-//    * @param {string} sessionId - Session UUID
-//    * @param {string} refreshToken - JWT refresh token
-//    * @param {string} tokenFamily - Token family UUID
-//    */
-//   async storeRefreshToken(sessionId, refreshToken, tokenFamily) {
-//     // Hash the refresh token before storing
-//     const tokenHash = await bcrypt.hash(refreshToken, 10);
-
-//     const query = `
-//       UPDATE sessions
-//       SET 
-//         refresh_token_hash = $1,
-//         access_token_family = $2,
-//         updated_at = CURRENT_TIMESTAMP
-//       WHERE id = $3
-//     `;
-
-//     try {
-//       await pool.query(query, [tokenHash, tokenFamily, sessionId]);
-//     } catch (error) {
-//       logger.error('Database error storing refresh token', { 
-//         error: error.message, 
-//         sessionId 
-//       });
-//       throw new Error('Failed to store refresh token');
-//     }
-//   }
-
-//   /**
-//    * Sanitize user object (remove sensitive data)
-//    * 
-//    * @param {Object} user - User object from database
-//    * @returns {Object} Sanitized user object
-//    */
-//   sanitizeUser(user) {
-//     const { password_hash, ...sanitized } = user;
-//     return sanitized;
-//   }
-
-//   /**
-//    * Get active sessions for user
-//    * Used for displaying "Active Sessions" in user dashboard
-//    * 
-//    * @param {string} userId - User UUID
-//    * @returns {Array} Array of active sessions
-//    */
-//   async getActiveSessions(userId) {
-//     const query = `
-//       SELECT 
-//         id,
-//         device_type,
-//         device_name,
-//         browser,
-//         os,
-//         ip_address,
-//         last_activity_at,
-//         created_at
-//       FROM sessions
-//       WHERE user_id = $1 
-//         AND is_active = TRUE
-//         AND expires_at > CURRENT_TIMESTAMP
-//       ORDER BY last_activity_at DESC
-//     `;
-
-//     try {
-//       const result = await pool.query(query, [userId]);
-//       return result.rows;
-//     } catch (error) {
-//       logger.error('Database error fetching active sessions', { 
-//         error: error.message, 
-//         userId 
-//       });
-//       throw new Error('Failed to fetch sessions');
-//     }
-//   }
-
-//   /**
-//    * Update session last activity timestamp
-//    * Called on each authenticated request
-//    * 
-//    * @param {string} sessionId - Session UUID
-//    */
-//   async updateSessionActivity(sessionId) {
-//     const query = `
-//       UPDATE sessions
-//       SET last_activity_at = CURRENT_TIMESTAMP
-//       WHERE id = $1
-//     `;
-
-//     try {
-//       await pool.query(query, [sessionId]);
-//     } catch (error) {
-//       // Non-critical error, just log it
-//       logger.debug('Failed to update session activity', { 
-//         error: error.message, 
-//         sessionId 
-//       });
-//     }
-//   }
-// }
-
-// module.exports = new AuthService();
 
 
 

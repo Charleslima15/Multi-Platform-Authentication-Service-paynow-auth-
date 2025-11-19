@@ -12,7 +12,7 @@ const BASE_URL = 'http://localhost:3000/api/v1';
 
 // Test data
 const testEmailUser = {
-  email: 'testuser@paynow.africa',
+  email: 'kehbuma185@gmail.com',
   password: 'SecurePass123!',
   firstName: 'John',
   lastName: 'Doe',
@@ -20,7 +20,7 @@ const testEmailUser = {
 };
 
 const testPhoneUser = {
-  phone: '+2348012345678',
+  phone: '+2348012345679',
   password: 'SecurePass456!',
   firstName: 'Jane',
   lastName: 'Smith',

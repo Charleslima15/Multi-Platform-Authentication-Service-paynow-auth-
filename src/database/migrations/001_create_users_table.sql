@@ -18,6 +18,7 @@ CREATE TABLE IF NOT EXISTS users (
     last_name VARCHAR(100),
     country_code VARCHAR(2) NOT NULL, -- ISO 3166-1 alpha-2: NG, KE, ZA, GH, TZ
     
+    
     -- Verification status
     is_email_verified BOOLEAN DEFAULT FALSE,
     is_phone_verified BOOLEAN DEFAULT FALSE,

@@ -4,8 +4,7 @@ const express = require('express');
 const helmet = require('helmet');
 const cors = require('cors');
 const morgan = require('morgan');
-const rateLimit = require('express-rate-limit');
-
+const cookieParser = require('cookie-parser'); // ADDED: For reading refresh token cookies
 const { pgPool, redisClient } = require('./config/database');
 const logger = require('./config/logger');
 const { errorHandler, notFound } = require('./middleware/errorHandler');
@@ -13,6 +12,7 @@ const { apiLimiter } = require('./middleware/rateLimiter');
 
 // Import routes
 const authRoutes = require('./routes/auth.routes');
+const usersRoutes = require('./routes/users.routes');
 
 const app = express();
 const PORT = process.env.PORT || 3000;
@@ -23,12 +23,15 @@ app.use(helmet());
 // CORS configuration
 app.use(cors({
   origin: process.env.ALLOWED_ORIGINS?.split(',') || '*',
-  credentials: true,
+  credentials: true, // Important: Allow cookies to be sent
 }));
 
 // Body parsing
 app.use(express.json({ limit: '10mb' }));
 app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+
+// Cookie parsing - CRITICAL for refresh tokens
+app.use(cookieParser());
 
 // Logging
 if (process.env.NODE_ENV !== 'test') {
@@ -37,20 +40,8 @@ if (process.env.NODE_ENV !== 'test') {
   }));
 }
 
-// Rate limiting - Global
+// Rate limiting - Global (for all /api routes)
 app.use('/api', apiLimiter);
-
-// Rate limiting - Auth endpoints (stricter)
-const authLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000, // 15 minutes
-  max: 20, // Limit each IP to 20 auth requests per window
-  message: {
-    success: false,
-    message: 'Too many authentication attempts, please try again later.'
-  },
-  standardHeaders: true,
-  legacyHeaders: false
-});
 
 // Health check endpoint
 app.get('/health', async (req, res) => {
@@ -99,14 +90,18 @@ app.get('/api/v1', (req, res) => {
       auth: {
         register: 'POST /api/v1/auth/register',
         verifyOTP: 'POST /api/v1/auth/verify-otp',
-        resendOTP: 'POST /api/v1/auth/resend-otp'
+        resendOTP: 'POST /api/v1/auth/resend-otp',
+        login: 'POST /api/v1/auth/login',
+        refresh: 'POST /api/v1/auth/refresh'
       }
     },
   });
 });
 
-// Mount auth routes with stricter rate limiting
-app.use('/api/v1/auth', authLimiter, authRoutes);
+// Mount auth routes (rate limiting is already applied per route in auth.routes.js)
+app.use('/api/v1/auth', authRoutes);
+// Mount user routes
+app.use('/api/v1/users', usersRoutes);
 
 // Error handling (must be last)
 app.use(notFound);
@@ -130,6 +125,7 @@ const server = app.listen(PORT, () => {
   logger.info(`🚀 PayNow Africa Auth Service running on port ${PORT}`);
   logger.info(`📍 Environment: ${process.env.NODE_ENV || 'development'}`);
   logger.info(`🔒 Security headers enabled`);
+  logger.info(`🍪 Cookie parser enabled`);
   logger.info(`⚡ Rate limiting active`);
 });
 
